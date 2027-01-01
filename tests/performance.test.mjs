@@ -259,6 +259,85 @@ test('isolated scans detect append, new logs, and deletion without losing daily/
   setDir(cwd, [['session-two', true]], ++stamp)
   dirs.delete(logDir('session-one')); files.delete(logFile('session-one'))
   check(await api.scan(), 75, 1, 1)
+  // 恢复到另一目录，日志头里的会话 ID 保持不变。
+  setDir(cwd, [['session-two', true], ['moved', true]], ++stamp)
+  setDir(logDir('moved'), [['session.v4.jsonl.zstd', false]], stamp)
+  files.set(logFile('moved'), { data: appended, mtimeMs: stamp })
+  check(await api.scan(), 75, 2, 0)
+})
+
+test('相同会话的两份归档只算一次，保留模型明细，不合并用量不同的记录', async () => {
+  const day = '2026-10-12'
+  const b = [10, 5, 0, 0]
+  const models = { 'p/m': b }
+  const entry = { id: 'session-one', first: 10, last: 20, size: 50, turns: 1, steps: 1, days: { [day]: b } }
+  const archived = {
+    old: { ...entry, path: 'old', models: {}, dayModels: {} },
+    moved: { ...entry, path: 'moved', models, dayModels: { [day]: models } },
+    other: { ...entry, path: 'other', days: { [day]: [5, 10, 0, 0] } },
+  }
+  let saved
+  const io = {
+    readFileSync: () => JSON.stringify({ version: 1, sessions: {}, orphans: {}, archived }),
+    statSync: () => ({ mtimeMs: 1 }), readdirSync: () => [],
+    mkdirSync() {}, writeFileSync(_, json) { saved = JSON.parse(json) }, renameSync() {},
+  }
+  const api = load('src/aggregate.ts', 'scan', { 'node:fs': io })
+  const r = await api.scan()
+  assert.equal(r.metrics.deletedSessions, 2)
+  assert.equal(r.metrics.totalTokens, 30)
+  assert.deepEqual(r.models, models)
+  assert.deepEqual(r.dayModels[day], models)
+  assert.deepEqual(Object.keys(saved.archived).sort(), ['moved', 'other'])
+  assert.equal((await api.scan()).metrics, r.metrics)
+})
+
+test('写缓存失败后，无新增数据的下一轮也会补写，成功后停止重试', async () => {
+  const name = 'session.v4.jsonl.zstd'
+  const frame = zlib.zstdCompressSync(Buffer.from('{"type":"session","id":"session-one"}\n'))
+  let attempts = 0
+  const io = {
+    statSync: () => ({ size: frame.length, mtimeMs: 1 }),
+    readdirSync: (_, options) => options ? [{ name, isDirectory: () => false, isFile: () => true }] : [],
+    readFileSync: file => file.endsWith(name) ? frame : '{}',
+    mkdirSync() {}, writeFileSync() {}, unlinkSync() {},
+    renameSync() { if (++attempts === 1) throw new Error('EBUSY') },
+  }
+  const api = load('src/aggregate.ts', 'scan', { 'node:fs': io })
+  const r = await api.scan()
+  assert.equal(attempts, 1)
+  assert.equal((await api.scan()).metrics, r.metrics)
+  assert.equal(attempts, 2)
+  await api.scan()
+  assert.equal(attempts, 2)
+})
+
+test('已结算的 attempt 即使没有 retry-started 也独立计费，未完成的仍由同一步替换', () => {
+  const { foldSessionLines, foldZstdSession } = load('src/aggregate.ts', 'foldSessionLines, foldZstdSession')
+  const time = 1791780000000
+  const step = { turn: 1, step: 2 }
+  const sample = { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } } }
+  const finish = { type: 'chunk', chunk: { type: 'finish', finish: { kind: 'error' } } }
+  const attempt = (...stream) => ({ type: 'assistant/attempt', time, data: { ...step, stream } })
+  const message = { type: 'assistant/message', time, data: { ...step, message: { source: { provider: 'p', model: 'm' } }, usage: { inputTokens: 20, outputTokens: 5 } } }
+  const jsonl = (...events) => events.map(e => JSON.stringify(e)).join('\n') + '\n'
+  const day = (...events) => Object.values(foldSessionLines(jsonl(...events, message)).days)[0]
+  assert.deepEqual(day(attempt(sample)), [20, 5, 0, 0])
+  assert.deepEqual(day(attempt(sample), { type: 'llm/retry-started', time, data: step }), [30, 10, 0, 0])
+  assert.deepEqual(day(attempt(sample, finish)), [30, 10, 0, 0])
+  assert.deepEqual(day(attempt(sample), attempt(sample, finish)), [30, 10, 0, 0])
+  assert.deepEqual(day(attempt(sample), attempt(finish)), [20, 5, 0, 0])
+  const frame = zlib.zstdCompressSync(Buffer.from(jsonl(attempt(sample, finish))))
+  assert.equal(foldZstdSession(frame).resume.u, null)
+})
+
+test('状态工具的会话总数包含已删归档', () => {
+  const { summaryText } = load('src/index.ts', 'summaryText', {
+    '@deepseek-ai/dsh-tools': {}, '@deepseek-ai/schemastery': { object() {}, string: () => ({ default() {} }) },
+    './pricing.js': { loadLocalPricing: () => ({}) }, './aggregate.js': {},
+  })
+  const metrics = { sessions: 2, deletedSessions: 3, mainSessions: 4, subagentSessions: 1 }
+  assert.match(summaryText({ metrics, source: {} }), /会话 5\(含已删归档 3\)（主 4 · 子代理 1/)
 })
 
 function clientFixture(fetcher) {
@@ -300,6 +379,7 @@ test('poll with only freshness telemetry changed reuses the data reference (no w
   f.advance(10_001)
   const second = await f.api.fetchState(true)
   assert.equal(second, first, 'only updatedAt changed → bail out')
+  assert.equal(f.api.getCache().updatedAt, 31_000, 'the header tracks the latest successful scan independently')
   assert.equal(n, 2)
 })
 

@@ -8,7 +8,7 @@
  *     每条事件带顶层 `time`（本地毫秒），`assistant/message.data.usage` /
  *     `assistant/attempt` 流尾 usage 携带 token 计数 → 按 time 归入本地日。
  *  2. 折叠语义逐行镜像 dsh-token-meter 的 tokenUsage 投影
- *     （usageOf + 同 turn/step 的 replace 语义 + llm/retry-started 清槽）：
+ *     （同 turn/step 的替换语义，retry-started 或带 finish 的 attempt 结束替换）：
  *     与 session_projcache 的 `rows.tokenUsage.val.totals` 逐会话精确一致
  *     （实测16/16 双有会话零差异），因此天级分桶和累计口径同源一致。
  *  3. 仅有投影缓存、日志已被清理的会话（孤儿）按 identity.createdAt 归日，
@@ -24,6 +24,7 @@ import path from 'node:path'
 import os from 'node:os'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 
 /** 一个会话某天的分桶：[uncachedInput, output, cacheRead, cacheWrite] */
 export type DayBuckets = Record<string, [number, number, number, number]>
@@ -146,8 +147,8 @@ export interface ScanResult {
 }
 
 const CACHE_VERSION = 1
-/** 模型分桶口径版本：条目须带 mv === MODELS_V 才信任其 models / 允许增量续扫（自愈中间版本写入的不完整 models）。 */
-const MODELS_V = 3
+/** v4 重新折叠现存日志，避免沿用旧版未结算的 attempt。已删归档保留原始统计。 */
+const MODELS_V = 4
 const HOME = os.homedir()
 export const SESSIONS_ROOT = path.join(HOME, '.dsh', 'sessions')
 export const PROJ_DIR = path.join(HOME, '.dsh', 'storages', 'session_projcache', 'sessions')
@@ -494,14 +495,30 @@ interface FoldResume {
  *  mtime/size 变更只触发守卫检查，不保证发现采样窗外改写；v1（64-hex）与 v2 摘要必不符，
  *  变更文件会全折一次自愈升级。 */
 const GUARD_WIN = 512 * 1024
-function digestPrefix(buf: Buffer, end: number): string {
+function digestPrefix(buf: Buffer, end: number, skipped = 0): string {
   if (end <= 0) return ''
   if (end > buf.length) end = buf.length
   const h = crypto.createHash('sha256')
   h.update(buf.subarray(0, Math.min(end, GUARD_WIN)))
   if (end > GUARD_WIN) h.update(buf.subarray(end - GUARD_WIN, end))
-  h.update(String(end))
+  h.update(String(end + skipped)) // end 是缓冲区偏移，v2 摘要使用文件绝对偏移
   return 'v2:' + h.digest('hex')
+}
+
+/** 大日志增量读取：[头窗][旧边界前的尾窗][新增内容]。新边界的尾窗也在这段数据内。 */
+function readLogWindows(file: string, size: number, skipped: number): Buffer {
+  const buf = Buffer.allocUnsafe(size - skipped)
+  const fd = fs.openSync(file, 'r')
+  try {
+    const rest = buf.length - GUARD_WIN
+    if (fs.readSync(fd, buf, 0, GUARD_WIN, 0) !== GUARD_WIN ||
+        fs.readSync(fd, buf, GUARD_WIN, rest, GUARD_WIN + skipped) !== rest) {
+      throw new Error('日志读取期间被截断')
+    }
+    return buf
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 /** 深拷贝日分桶（续扫状态机在 days 上原地加减，不得共享引用污染缓存条目）。 */
@@ -859,7 +876,11 @@ function foldLine(st: FoldState, line: string): void {
     return
   }
   if (ty !== 'assistant/message' && ty !== 'assistant/attempt') return
-  foldAssistantSample(st, t, usageOf(ev), ev?.data?.turn, ev?.data?.step, modelOfEvent(ev))
+  const sample = usageOf(ev)
+  foldAssistantSample(st, t, sample, ev?.data?.turn, ev?.data?.step, modelOfEvent(ev))
+  // 上下文压缩等恢复路径直接重发，没有 llm/retry-started。已结算的用量不能被下一次请求替换。
+  if (ty === 'assistant/attempt' && sample &&
+      ev.data.stream.some((r: any) => r?.type === 'chunk' && r.chunk?.type === 'finish')) st.last = null
 }
 
 function finishFold(st: FoldState): FoldedSession {
@@ -870,6 +891,8 @@ function finishFold(st: FoldState): FoldedSession {
 /** 续扫种子：off = 上次已消费完整帧边界；st = 上次落盘的折叠状态（runScan 侧深拷贝构造）。 */
 export interface FoldSeed {
   off: number
+  /** 头尾采样窗之间省略的字节数。off 和返回的 resume.r 始终为文件绝对偏移。 */
+  skipped?: number
   st: FoldState
 }
 
@@ -905,7 +928,8 @@ export function* foldZstdSessionSteps(
     sliceAt = Date.now() + sliceMs
     return true
   }
-  const it = iterDecodedFrames(buf, seed ? seed.off : 0)
+  const skipped = seed?.skipped ?? 0
+  const it = iterDecodedFrames(buf, seed ? seed.off - skipped : 0)
   let carry = ''
   let r = it.next()
   while (!r.done) {
@@ -926,7 +950,7 @@ export function* foldZstdSessionSteps(
     r = it.next()
   }
   if (carry !== '') foldLine(st, carry)
-  const ret = r.done ? r.value : { dropped: 0, off: seed ? seed.off : 0 }
+  const ret = r.value
   // 撕裂尾行不参与续扫（writer 契约保证 append 批次以 \n 结尾 ⇒ 常态为空；若出现，
   // 其半行不折入结果也不计入边界 ⇒ 下次续解补全，不重计）
   const clean = carry === ''
@@ -934,7 +958,7 @@ export function* foldZstdSessionSteps(
     folded: finishFold(st),
     dropped: ret.dropped,
     resume: clean
-      ? { r: ret.off, h: digestPrefix(buf, ret.off), u: st.last, t: Array.from(st.turnSet) }
+      ? { r: ret.off + skipped, h: digestPrefix(buf, ret.off, skipped), u: st.last, t: Array.from(st.turnSet) }
       : { r: -1, h: '', u: null, t: [] },
   }
 }
@@ -1089,6 +1113,7 @@ async function readProjcache(): Promise<Map<string, ProjMeta>> {
  *  无需重读重 parse（~1MB JSON 每次数十 ms）；saveCache 同步刷新 memo。模块重导入（热重载）
  *  自然失效。 */
 let cacheMemo: CacheDoc | null = null
+let cacheWritePending = false
 
 function loadCache(): CacheDoc {
   if (cacheMemo) return cacheMemo
@@ -1109,13 +1134,15 @@ function loadCache(): CacheDoc {
 
 function saveCache(doc: CacheDoc): void {
   cacheMemo = doc
+  const tmp = CACHE_FILE + '.' + Math.random().toString(36).slice(2, 8) + '.tmp'
   try {
     fs.mkdirSync(CACHE_DIR, { recursive: true })
-    const tmp = CACHE_FILE + '.' + Math.random().toString(36).slice(2, 8) + '.tmp' // 随机后缀防并发写互踩
     fs.writeFileSync(tmp, JSON.stringify(doc))
     fs.renameSync(tmp, CACHE_FILE)
+    cacheWritePending = false
   } catch {
-    /* 缓存写失败不影响本次结果 */
+    cacheWritePending = true
+    try { fs.unlinkSync(tmp) } catch { /* 临时文件尚未创建或仍被占用 */ }
   }
 }
 
@@ -1289,6 +1316,34 @@ function mergeDays(sessions: Record<string, LogSessionEntry>, orphans: Record<st
 
 let inflight: Promise<ScanResult> | null = null
 
+/** 同一会话换目录后可能留下两份记录。只合并时间范围、步骤及每日四桶都一致的副本。 */
+function deduplicateArchives(cache: CacheDoc): boolean {
+  const seen = new Map<string, LogSessionEntry>()
+  for (const s of Object.values(cache.sessions)) seen.set(bareId(s.id), s)
+  let changed = false
+  for (const a of Object.values(cache.archived)) {
+    const id = bareId(a.id)
+    const prior = seen.get(id)
+    if (!prior) {
+      seen.set(id, a)
+      continue
+    }
+    if (prior.first !== a.first || prior.last !== a.last || prior.steps !== a.steps ||
+        !isDeepStrictEqual(prior.days, a.days)) continue
+    // 优先保留活日志。旧归档可能只有总量，保留带模型明细的版本。
+    const richer = Object.keys(a.models ?? {}).length > Object.keys(prior.models ?? {}).length ||
+      Object.keys(a.dayModels ?? {}).length > Object.keys(prior.dayModels ?? {}).length
+    if (cache.archived[prior.path] && richer) {
+      delete cache.archived[prior.path]
+      seen.set(id, a)
+    } else {
+      delete cache.archived[a.path]
+    }
+    changed = true
+  }
+  return changed
+}
+
 /** 已删除日志 → 归档保留已折叠分桶（删除会话不丢历史用量）；复活且重解码成功 → 移回活会话。 */
 function archiveDeletedLogs(cache: CacheDoc, alive: Set<string>): boolean {
   let changed = false
@@ -1317,14 +1372,21 @@ function archiveDeletedLogs(cache: CacheDoc, alive: Set<string>): boolean {
  */
 function backfillEmptyArchived(archived: Record<string, LogSessionEntry>, proj: Map<string, ProjMeta>): boolean {
   let changed = false
+  let byBareId: Map<string, ProjMeta> | null = null
   for (const rel of Object.keys(archived)) {
     const a = archived[rel]
     if (a.days && Object.keys(a.days).length > 0) continue
-    const ab = bareId(a.id)
-    let pm: ProjMeta | null = null
-    for (const [pid, m] of proj) {
-      if (bareId(pid) === ab) { pm = m; break }
+    if (!byBareId) {
+      // 首次遇到空归档才建索引：O(投影) 一次，替代每个空归档线性扫全投影（原 O(归档×投影)）。
+      // 保持原 first-wins 语义：同 bareId 的多个投影 key（带/不带 session- 前缀）只认第一个。
+      byBareId = new Map<string, ProjMeta>()
+      for (const [pid, m] of proj) {
+        const b = bareId(pid)
+        if (!byBareId.has(b)) byBareId.set(b, m)
+      }
     }
+    const ab = bareId(a.id)
+    const pm = byBareId.get(ab)
     if (!pm || !pm.totals) continue
     const day = a.first > 0 ? dayKey(a.first) : pm.created > 0 ? dayKey(pm.created) : null
     const t = pm.totals[0] + pm.totals[1] + pm.totals[2] + pm.totals[3]
@@ -1459,7 +1521,8 @@ async function runScan(): Promise<ScanResult> {
   let decoded = 0
   let cacheHits = 0
   let droppedFrames = 0
-  let dirty = false // 任何分桶/归档/孤儿变动才回写 cache.json（无变更的 60s 轮询零磁盘写）
+  let dirty = false
+  let checkDuplicates = !derivedMemo
 
   // 让出事件循环：解码+折叠是同步 CPU 工作，按 8ms 时间片让出。
   // 时间片检查同时落在「文件之间」与「帧之间」——单文件 19MB/8952 帧时若只在文件边界检查，
@@ -1481,26 +1544,22 @@ async function runScan(): Promise<ScanResult> {
       continue
     }
     const prev = cache.sessions[rel]
-    // models 不可信（缺失或口径版本不符）→ 视为未命中：本轮对该文件全量重折补齐（一次性成本 ~0.8s）
+    // 旧口径日志全量重折一次，之后恢复增量续扫。
     if (prev && prev.mtime === st.mtimeMs && prev.size === st.size && prev.models !== undefined && prev.mv === MODELS_V) {
       cacheHits += 1
       continue
     }
     try {
-      const buf = fs.readFileSync(abs)
-      // 增量续扫判定：仅追加日志 ⇒ 前缀 [0,r) 字节不变（sha256 守卫）时，只解折叠 r 之后的
-      // 新帧并从上次折叠状态续跑。旧条目（无 r/h/u/t）与守卫不符（改写/迁移/撕裂 carry）
-      // 一律回全量折叠，完成后补齐续扫字段（自动升级）。
-      const resumable =
-        !!prev &&
-        typeof prev.r === 'number' && prev.r > 0 && prev.r <= buf.length &&
-        typeof prev.h === 'string' && prev.h.length >= 64 &&
-        Array.isArray(prev.t) &&
-        digestPrefix(buf, prev.r) === prev.h
+      const off = prev?.r ?? 0
+      const resumable = prev?.mv === MODELS_V && off > 0 && off <= st.size &&
+        prev.h?.startsWith('v2:') && Array.isArray(prev.t)
+      const skipped = resumable ? Math.max(0, off - 2 * GUARD_WIN) : 0
+      let buf = skipped ? readLogWindows(abs, st.size, skipped) : fs.readFileSync(abs)
       let seed: FoldSeed | null = null
-      if (resumable && prev && prev.mv === MODELS_V) {
+      if (resumable && digestPrefix(buf, off - skipped, skipped) === prev.h) {
         seed = {
-          off: prev.r as number,
+          off,
+          skipped,
           st: {
             out: {
               id: prev.id, cwd: prev.cwd, title: prev.title,
@@ -1514,6 +1573,9 @@ async function runScan(): Promise<ScanResult> {
             last: prev.u ? { turn: prev.u.turn, step: prev.u.step, day: prev.u.day, b: prev.u.b.slice() as Buckets, m: prev.u.m ?? '' } : null,
           },
         }
+      } else if (skipped) {
+        // 旧前缀已改写，必须补回省略区域并从头折叠。
+        buf = fs.readFileSync(abs)
       }
       const steps = foldZstdSessionSteps(buf, 8, seed)
       let r = steps.next()
@@ -1544,6 +1606,7 @@ async function runScan(): Promise<ScanResult> {
         t: resume.t,
       }
       decoded += 1
+      if (!prev || prev.id !== cache.sessions[rel].id) checkDuplicates = true
       dirty = true
     } catch {
       /* 整文件不可解 → 保留旧缓存（若有） */
@@ -1551,14 +1614,13 @@ async function runScan(): Promise<ScanResult> {
   }
   // 归档 → 空归档兜底 → 孤儿投影（拆为独立纯函数，runScan 只做编排）
   const archived = cache.archived
-  if (archiveDeletedLogs(cache, alive)) dirty = true
+  if (archiveDeletedLogs(cache, alive)) dirty = checkDuplicates = true
   if (backfillEmptyArchived(archived, proj)) dirty = true
   if (repairArchivedDayModels(archived)) dirty = true
+  if (checkDuplicates && deduplicateArchives(cache)) dirty = true
   if (collectOrphans(cache, proj)) dirty = true
-  if (dirty) {
-    cache.lastRun = Date.now()
-    saveCache(cache)
-  }
+  if (dirty) cache.lastRun = Date.now()
+  if (dirty || cacheWritePending) saveCache(cache)
 
   // 子代理识别：rows.subagent.identity.label（子会话自身） ∪ 父会话 subagentCatalog.childId
   const subagentBare = new Set<string>()

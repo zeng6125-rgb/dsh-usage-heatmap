@@ -183,6 +183,8 @@ interface FoldResume {
 /** 续扫种子：off = 上次已消费完整帧边界；st = 上次落盘的折叠状态（runScan 侧深拷贝构造）。 */
 export interface FoldSeed {
     off: number;
+    /** 头尾采样窗之间省略的字节数。off 和返回的 resume.r 始终为文件绝对偏移。 */
+    skipped?: number;
     st: FoldState;
 }
 /**

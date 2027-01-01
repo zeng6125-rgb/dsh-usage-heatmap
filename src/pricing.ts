@@ -12,9 +12,12 @@ import path from 'node:path'
 export type Buckets = [number, number, number, number]
 export interface Rates { input: number; output: number; cacheRead: number; cacheWrite: number }
 export interface PriceEntry { rates: Rates; source: 'override' | 'pi-ai' | 'openrouter' }
+type PriceIndex = Record<string, PriceEntry | null>
 export interface PricingTable {
   usdCny: number
-  entries: Record<string, PriceEntry>
+  byProviderId: PriceIndex
+  byModelId: PriceIndex
+  entries: PriceIndex
   sources: { piAi: number; openrouter: number; overrides: number }
 }
 export interface ModelCost {
@@ -52,20 +55,29 @@ export function normalizeModelKey(s: string): string {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
-function put(table: PricingTable, key: string, rates: Rates, source: PriceEntry['source']): void {
-  const k = normalizeModelKey(key)
-  if (k) table.entries[k] = { rates, source }
+// 同一键有多套单价时保留冲突标记，避免结果取决于文件顺序。
+function putUnique(index: PriceIndex, key: string, entry: PriceEntry): void {
+  if (!key) return
+  const old = index[key]
+  if (old === undefined) index[key] = entry
+  else if (old) {
+    const a = old.rates, b = entry.rates
+    if (a.input !== b.input || a.output !== b.output || a.cacheRead !== b.cacheRead || a.cacheWrite !== b.cacheWrite) index[key] = null
+  }
 }
 
 /** 同步加载：pi-ai 内置表 + 用户覆盖表。任何源缺失/损坏都退化为「其余源照常」。 */
 export function loadLocalPricing(): PricingTable {
   const table: PricingTable = {
     usdCny: 7.2,
-    entries: {},
+    byProviderId: Object.create(null),
+    byModelId: Object.create(null),
+    entries: Object.create(null),
     sources: { piAi: 0, openrouter: 0, overrides: 0 },
   }
 
   const dir = piAiDataDir()
+  const names: PriceIndex = Object.create(null)
   try {
     for (const file of fs.readdirSync(dir)) {
       if (!file.endsWith('.json')) continue
@@ -74,25 +86,37 @@ export function loadLocalPricing(): PricingTable {
         if (!api || typeof api !== 'object') continue
         for (const m of Object.values(api) as any[]) {
           if (!m || !isRates(m.cost)) continue
-          // 全零 = 未定价，不写入（避免把 catalog 里的免费/占位条目当价格）
+          const entry: PriceEntry = { rates: m.cost, source: 'pi-ai' }
+          // 完整 ID 保留路径和标点。全零只用于阻止该服务商误用别家的同名价格。
+          if (m.provider && m.id) putUnique(table.byProviderId, (m.provider + '/' + m.id).toLowerCase(), entry)
           if (!(m.cost.input || m.cost.output || m.cost.cacheRead || m.cost.cacheWrite)) continue
-          put(table, m.id || '', m.cost, 'pi-ai')
-          if (m.name && m.name !== m.id) put(table, m.name, m.cost, 'pi-ai')
+          if (m.id) {
+            putUnique(table.byModelId, m.id.toLowerCase(), entry)
+            putUnique(table.entries, normalizeModelKey(m.id), entry)
+          }
+          if (m.name && m.name !== m.id) putUnique(names, normalizeModelKey(m.name), entry)
           table.sources.piAi++
         }
       }
     }
   } catch { /* 目录不存在：跳过 */ }
+  // 显示名仅在没有对应模型 ID 时用作别名。
+  for (const k of Object.keys(names)) if (!(k in table.entries)) table.entries[k] = names[k]
 
   try {
     const j = JSON.parse(fs.readFileSync(overrideFile(), 'utf8'))
-    if (typeof j.usdCny === 'number' && j.usdCny > 0) table.usdCny = j.usdCny
+    if (Number.isFinite(j.usdCny) && j.usdCny > 0) table.usdCny = j.usdCny
     if (j.models && typeof j.models === 'object') {
+      const aliases: PriceIndex = Object.create(null)
       for (const [name, rates] of Object.entries(j.models)) {
         if (!isRates(rates)) continue
-        put(table, name, rates, 'override')
+        const entry: PriceEntry = { rates, source: 'override' }
+        const index = name.includes('/') ? table.byProviderId : table.byModelId
+        index[name.toLowerCase()] = entry
+        putUnique(aliases, normalizeModelKey(name), entry)
         table.sources.overrides++
       }
+      Object.assign(table.entries, aliases)
     }
   } catch { /* 无覆盖表：用默认值 */ }
 
@@ -103,6 +127,7 @@ export function loadLocalPricing(): PricingTable {
 export function mergeOpenRouter(table: PricingTable, json: unknown): PricingTable {
   const data = (json as any)?.data
   if (!Array.isArray(data)) return table
+  const aliases: PriceIndex = Object.create(null)
   for (const m of data) {
     const p = m?.pricing
     if (!p || typeof p !== 'object') continue
@@ -111,23 +136,27 @@ export function mergeOpenRouter(table: PricingTable, json: unknown): PricingTabl
       input: num(p.prompt), output: num(p.completion),
       cacheRead: num(p.input_cache_read), cacheWrite: num(p.input_cache_write),
     }
-    if (!(rates.input || rates.output || rates.cacheRead || rates.cacheWrite)) continue
     const k = normalizeModelKey(m.id || '')
     if (!k) continue
-    // 同时按 id 全名与裸名（去 provider 前缀）探测；任一已有价就跳过，避免覆盖本地/覆盖表权威价
+    if (!(rates.input || rates.output || rates.cacheRead || rates.cacheWrite)) {
+      table.byProviderId[String(m.id).toLowerCase()] ??= null
+      continue
+    }
+    // 完整 ID 已有本地价时，短名仍可能缺价。收齐各路由后只补无歧义的短名。
     const bare = String(m.id || '').split('/').pop() || ''
     const kb = bare && bare !== m.id ? normalizeModelKey(bare) : ''
-    if (table.entries[k] || (kb && table.entries[kb])) continue
-    put(table, m.id, rates, 'openrouter')
-    if (kb) put(table, bare, rates, 'openrouter')
+    if (kb ? table.entries[kb] : table.entries[k]) continue
+    const entry: PriceEntry = { rates, source: 'openrouter' }
+    table.entries[k] ??= entry
+    if (kb) putUnique(aliases, kb, entry)
     table.sources.openrouter++
   }
+  for (const k of Object.keys(aliases)) if (!table.entries[k]) table.entries[k] = aliases[k]
   return table
 }
 
 /** 后台刷新：失败（离线/超时）静默保留本地表，绝不阻塞面板；失败重试一次，避免启动瞬时抖动导致本轮无 OpenRouter 价。 */
-export async function refreshPricing(): Promise<PricingTable> {
-  const table = loadLocalPricing()
+export async function refreshPricing(table = loadLocalPricing()): Promise<PricingTable> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const r = await fetch('https://openrouter.ai/api/v1/models', { signal: AbortSignal.timeout(8000) })
@@ -146,10 +175,23 @@ export function costOf(rates: Rates, b: Buckets): number {
 }
 
 function lookup(table: PricingTable, fullName: string): PriceEntry | undefined {
-  const exact = table.entries[normalizeModelKey(fullName)]
-  if (exact) return exact
-  const bare = fullName.includes('/') ? fullName.slice(fullName.indexOf('/') + 1) : ''
-  return bare ? table.entries[normalizeModelKey(bare)] : undefined
+  const id = fullName.toLowerCase()
+  const provider = table.byProviderId[id]
+  if (provider?.source === 'override') return provider
+  const full = table.entries[normalizeModelKey(fullName)]
+  if (full?.source === 'override') return full
+  const bare = id.slice(id.indexOf('/') + 1)
+  const bareId = table.byModelId[bare]
+  if (bareId?.source === 'override') return bareId
+  const model = table.entries[normalizeModelKey(bare)]
+  if (model?.source === 'override') return model
+  if (provider !== undefined) return provider ?? undefined
+  // 代理路由的模型 ID 可自带斜杠。先用完整 ID，避免与其他模型的归一化键相撞。
+  const direct = table.byModelId[id] ?? bareId
+  if (direct) return direct
+  if (full?.source === 'pi-ai') return full
+  if (model?.source === 'pi-ai') return model
+  return full ?? model ?? undefined
 }
 
 /** 由逐模型四桶生成成本视图；不改缓存口径、不重扫日志。 */

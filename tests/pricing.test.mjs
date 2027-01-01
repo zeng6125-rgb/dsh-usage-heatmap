@@ -76,6 +76,105 @@ test('loadLocalPricing: reads pi-ai rates and honors override precedence + usdCn
   cleanup()
 })
 
+test('pi-ai: service-specific IDs outrank aliases, conflicting and zero prices never borrow another rate', t => {
+  const { api, cleanup } = fixture({ piAi: {
+    azure: { provider: 'azure', id: 'gpt-5.2', cost: R(1.75, 14, 0.175, 0) },
+    pro: { provider: 'gateway', id: 'openai/gpt-5.2-pro', name: 'GPT 5.2 ', cost: R(21, 168, 0, 0) },
+    a: { provider: 'a', id: 'foo', name: 'Foo Chat', cost: R(1, 2, 0, 0) },
+    b: { provider: 'b', id: 'foo', name: 'Foo Chat', cost: R(2, 4, 0, 0) },
+    free: { provider: 'free', id: 'foo', cost: R(0, 0, 0, 0) },
+    other: { provider: 'other', id: 'foo', name: 'Foo Chat', cost: R(2, 4, 0, 0) },
+  } })
+  t.after(cleanup)
+  const names = ['azure/gpt-5.2', 'relay/gpt-5.2', 'gateway/openai/gpt-5.2-pro', 'a/foo', 'b/foo', 'free/foo', 'relay/foo', 'relay/Foo Chat']
+  const { models } = api.buildModelPricing(Object.fromEntries(names.map(k => [k, [1e6, 0, 0, 0]])), api.loadLocalPricing())
+  assert.deepEqual(names.map(k => models[k].rates?.input), [1.75, 1.75, 21, 1, 2, undefined, undefined, undefined])
+})
+
+test('full and bare overrides take precedence over a qualified catalog ID', t => {
+  const { api, cleanup } = fixture({
+    piAi: {
+      base: { provider: 'anthropic', id: 'claude-sonnet-4-6', cost: R(3, 15, 0.3, 3.75) },
+      via: { provider: 'gateway', id: 'anthropic/claude-sonnet-4-6', cost: R(3, 15, 0.3, 3.75) },
+    },
+    overrides: { models: { 'claude-sonnet-4-6': R(1, 0, 0, 0), 'alt/claude-sonnet-4-6': R(2, 0, 0, 0) } },
+  })
+  t.after(cleanup)
+  const { models } = api.buildModelPricing({
+    'anthropic/claude-sonnet-4-6': [1e6, 0, 0, 0],
+    'alt/claude-sonnet-4-6': [1e6, 0, 0, 0],
+  }, api.loadLocalPricing())
+  assert.equal(models['anthropic/claude-sonnet-4-6'].usd, 1)
+  assert.equal(models['alt/claude-sonnet-4-6'].usd, 2)
+})
+
+test('a proxy model ID keeps slashes distinct from dots, even with conflicting normalized aliases', t => {
+  const { api, cleanup } = fixture({ piAi: {
+    a: { provider: 'bedrock', id: 'anthropic.claude-sonnet-4-6', cost: R(3.3, 16.5, 0.33, 4.125) },
+    b: { provider: 'gateway', id: 'anthropic/claude-sonnet-4.6', cost: R(3, 15, 0.3, 3.75) },
+  } })
+  t.after(cleanup)
+  const { models } = api.buildModelPricing({
+    'op/anthropic/claude-sonnet-4.6': [1e6, 0, 0, 0],
+    'op/anthropic.claude-sonnet-4-6': [1e6, 0, 0, 0],
+  }, api.loadLocalPricing())
+  assert.equal(models['op/anthropic/claude-sonnet-4.6'].usd, 3)
+  assert.equal(models['op/anthropic.claude-sonnet-4-6'].usd, 3.3)
+})
+
+test('refreshPricing: reuse the loaded table and distinguish OpenRouter routes with the same suffix', async t => {
+  const { api, cleanup, overrideFile } = fixture({ openRouter: { data: [
+    { id: 'one/model', pricing: { prompt: '0.000001' } },
+    { id: 'two/model', pricing: { prompt: '0.000002' } },
+    { id: 'three/single', pricing: { prompt: '0.000003' } },
+    { id: 'free/single', pricing: { prompt: '0', completion: '0' } },
+  ] } })
+  t.after(cleanup)
+  const table = api.loadLocalPricing()
+  fs.writeFileSync(overrideFile, JSON.stringify({ usdCny: 8 }))
+  const merged = await api.refreshPricing(table)
+  assert.equal(merged.usdCny, 7.2)
+  const { models } = api.buildModelPricing({
+    'op/one/model': [1e6, 0, 0, 0], 'op/two/model': [1e6, 0, 0, 0],
+    'op/model': [1e6, 0, 0, 0], 'op/single': [1e6, 0, 0, 0],
+    'free/single': [1e6, 0, 0, 0],
+  }, merged)
+  assert.equal(models['op/one/model'].usd, 1)
+  assert.equal(models['op/two/model'].usd, 2)
+  assert.equal(models['op/model'].priced, false)
+  assert.equal(models['op/single'].usd, 3)
+  assert.equal(models['free/single'].priced, false)
+})
+
+test('a known qualified model does not suppress a missing short-name price from OpenRouter', t => {
+  const { api, cleanup } = fixture({ piAi: {
+    full: { provider: 'gateway', id: 'vendor/model', cost: R(2, 3, 0, 0) },
+    a: { provider: 'a', id: 'model', cost: R(2, 3, 0, 0) },
+    b: { provider: 'b', id: 'model', cost: R(4, 6, 0, 0) },
+  } })
+  t.after(cleanup)
+  const table = api.mergeOpenRouter(api.loadLocalPricing(), { data: [
+    { id: 'vendor/model', pricing: { prompt: '0.000001' } },
+  ] })
+  const { models } = api.buildModelPricing({
+    'relay/model': [1e6, 0, 0, 0], 'gateway/vendor/model': [1e6, 0, 0, 0],
+  }, table)
+  assert.equal(models['relay/model'].usd, 1)
+  assert.equal(models['gateway/vendor/model'].usd, 2)
+})
+
+test('explicit overrides distinguish names that have the same normalized key', t => {
+  const { api, cleanup } = fixture({ overrides: { models: {
+    'op/vendor/large': R(1, 0, 0, 0), 'op/vendor.large': R(2, 0, 0, 0),
+  } } })
+  t.after(cleanup)
+  const { models } = api.buildModelPricing({
+    'op/vendor/large': [1e6, 0, 0, 0], 'op/vendor.large': [1e6, 0, 0, 0],
+  }, api.loadLocalPricing())
+  assert.equal(models['op/vendor/large'].usd, 1)
+  assert.equal(models['op/vendor.large'].usd, 2)
+})
+
 test('mergeOpenRouter: USD/token strings ×1e6, only fills gaps, skips malformed', () => {
   const { api, cleanup } = fixture({
     piAi: { 'chat:deepseek-flash': { id: 'deepseek-flash', cost: R(0.3, 1.2, 0.006, 0) } },
